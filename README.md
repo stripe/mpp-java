@@ -155,6 +155,27 @@ The Tempo Relay performs its own replay protection.
 
 ## Releasing
 
+### Release environment setup
+
+The Publish workflow uses GitHub's `release` environment. Before pushing the next release
+tag, coordinate with the release owners to:
+
+1. Create the `release` environment. Restrict deployments to version tags (`v[0-9]*`) and
+   protect creation and updates of `v*` tags. Confirm the required protection settings with
+   Security. The `stripe-java` repository uses this environment and tag pattern.
+2. Add these **environment secrets**, using the same names as `stripe-java`:
+   `GPG_SIGNING_PRIVKEY`, `GPG_SIGNING_PASSPHRASE`, `NEXUS_USERNAME`, and
+   `NEXUS_PASSWORD`. The `NEXUS_*` values authenticate publication to Sonatype Central.
+3. Add `GPG_SIGNING_KEYID` as an environment **variable**; it is a public key identifier.
+4. Remove these repository secrets:
+   `GPG_SIGNING_PRIVKEY`, `GPG_SIGNING_PASSPHRASE`, `GPG_SIGNING_KEYID`,
+   `NEXUS_USERNAME`, and `NEXUS_PASSWORD`. GitHub can fall back to repository secrets
+   when an environment secret with the same name is absent. The workflow cannot verify
+   secret scope, so moving the workflow alone does not remove repository-level exposure.
+
+The workflow checks that release configuration is present. Coordinate the cutover before
+the next release.
+
 1. Create a release branch and update `VERSION_NAME` in `gradle.properties` and the version references in this README.
 2. Open a PR and let CI pass.
 3. Merge the PR to `main`.

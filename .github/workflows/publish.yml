@@ -31,6 +31,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build]
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: read
     steps:
@@ -41,10 +42,25 @@ jobs:
           distribution: 'temurin'
           cache: gradle
 
+      - name: Check release environment configuration
+        run: |
+          for name in GPG_SIGNING_PRIVKEY GPG_SIGNING_PASSPHRASE GPG_SIGNING_KEYID NEXUS_USERNAME NEXUS_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing release configuration: $name"
+              exit 1
+            fi
+          done
+        env:
+          GPG_SIGNING_PRIVKEY: ${{ secrets.GPG_SIGNING_PRIVKEY }}
+          GPG_SIGNING_PASSPHRASE: ${{ secrets.GPG_SIGNING_PASSPHRASE }}
+          GPG_SIGNING_KEYID: ${{ vars.GPG_SIGNING_KEYID }}
+          NEXUS_USERNAME: ${{ secrets.NEXUS_USERNAME }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+
       - name: Configure GPG Key
         run: |
-          set -ex
-          echo $GPG_SIGNING_PRIVKEY | base64 --decode | gpg --import --batch --yes --pinentry-mode loopback --passphrase "$GPG_SIGNING_PASSPHRASE"
+          set -euo pipefail
+          printf '%s' "$GPG_SIGNING_PRIVKEY" | base64 --decode | gpg --import --batch --yes --pinentry-mode loopback --passphrase "$GPG_SIGNING_PASSPHRASE"
         env:
           GPG_SIGNING_PRIVKEY: ${{ secrets.GPG_SIGNING_PRIVKEY }}
           GPG_SIGNING_PASSPHRASE: ${{ secrets.GPG_SIGNING_PASSPHRASE }}
@@ -60,5 +76,5 @@ jobs:
         env:
           NEXUS_USERNAME: ${{ secrets.NEXUS_USERNAME }}
           NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
-          GPG_SIGNING_KEYID: ${{ secrets.GPG_SIGNING_KEYID }}
+          GPG_SIGNING_KEYID: ${{ vars.GPG_SIGNING_KEYID }}
           GPG_SIGNING_PASSPHRASE: ${{ secrets.GPG_SIGNING_PASSPHRASE }}

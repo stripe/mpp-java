@@ -60,6 +60,8 @@ public class TempoChargeIntent implements Intent {
         Pattern.compile("^did:pkh:eip155:(0|[1-9]\\d*):([^:]+)$");
     private static final Pattern ADDRESS =
         Pattern.compile("^0x[a-fA-F0-9]{40}$");
+    private static final Pattern TRANSACTION_HASH =
+        Pattern.compile("^0x[a-fA-F0-9]{64}$");
 
     private final String rpcUrl;
     private final int maxRetries;
@@ -124,7 +126,7 @@ public class TempoChargeIntent implements Intent {
 
     private Receipt verifyTransaction(String rawTx, Map<String, Object> request, Credential credential) {
         String sourceAddress = parseCredentialSource(credential.source(), chainIdFrom(request));
-        String txHash = rpc.sendRawTransaction(rpcUrl, rawTx);
+        String txHash = canonicalTransactionHash(rpc.sendRawTransaction(rpcUrl, rawTx));
         return claimOnce(awaitReceipt(txHash, request, credential, sourceAddress));
     }
 
@@ -132,16 +134,23 @@ public class TempoChargeIntent implements Intent {
         // Validate the declared payer before reserving the hash so a malformed
         // source cannot burn an otherwise valid payment.
         String sourceAddress = parseCredentialSource(credential.source(), chainIdFrom(request));
-        return claimOnce(awaitReceipt(txHash, request, credential, sourceAddress));
+        return claimOnce(awaitReceipt(canonicalTransactionHash(txHash), request, credential, sourceAddress));
     }
 
     /** Records first use of the settled transaction, rejecting a hash that was already claimed. */
     private Receipt claimOnce(Receipt receipt) {
-        String txHash = receipt.reference();
-        if (!store.tryClaim(REPLAY_KEY_PREFIX + txHash.toLowerCase(Locale.ROOT))) {
+        String txHash = canonicalTransactionHash(receipt.reference());
+        if (!store.tryClaim(REPLAY_KEY_PREFIX + txHash)) {
             throw new VerificationFailedException("transaction hash already used: " + txHash);
         }
         return receipt;
+    }
+
+    private static String canonicalTransactionHash(String txHash) {
+        if (txHash == null || !TRANSACTION_HASH.matcher(txHash).matches()) {
+            throw new VerificationFailedException("invalid transaction hash");
+        }
+        return txHash.toLowerCase(Locale.ROOT);
     }
 
     private Receipt awaitReceipt(

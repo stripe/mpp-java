@@ -67,6 +67,10 @@ jobs:
         env:
           TEMPO_RPC_URL: http://localhost:8545
 
+      - name: Show Tempo node logs on failure
+        if: failure()
+        run: docker compose logs --no-color tempo
+
       - name: Stop Tempo node
         if: always()
         run: docker compose down

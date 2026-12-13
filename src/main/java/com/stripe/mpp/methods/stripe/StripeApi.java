@@ -4,6 +4,7 @@ import com.stripe.StripeClient;
 import com.stripe.exception.StripeException;
 import com.stripe.model.PaymentIntent;
 import com.stripe.net.RequestOptions;
+import com.stripe.net.StripeResponse;
 import com.stripe.param.PaymentIntentCreateParams;
 import com.stripe.mpp.error.VerificationFailedException;
 
@@ -20,14 +21,24 @@ class StripeApi {
     static final class Result {
         private final String id;
         private final String status;
+        private final boolean replayed;
 
-        Result(String id, String status) {
+        Result(String id, String status, boolean replayed) {
             this.id = id;
             this.status = status;
+            this.replayed = replayed;
+        }
+
+        static Result fromPaymentIntent(PaymentIntent intent) {
+            StripeResponse response = intent.getLastResponse();
+            boolean replayed = response != null && response.headers()
+                .allValues("Idempotent-Replayed").stream().anyMatch("true"::equalsIgnoreCase);
+            return new Result(intent.getId(), intent.getStatus(), replayed);
         }
 
         String id() { return id; }
         String status() { return status; }
+        boolean replayed() { return replayed; }
 
         @Override
         public boolean equals(Object o) {
@@ -35,17 +46,18 @@ class StripeApi {
             if (!(o instanceof Result)) return false;
             Result result = (Result) o;
             return Objects.equals(id, result.id)
-                && Objects.equals(status, result.status);
+                && Objects.equals(status, result.status)
+                && replayed == result.replayed;
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(id, status);
+            return Objects.hash(id, status, replayed);
         }
 
         @Override
         public String toString() {
-            return "Result[id=" + id + ", status=" + status + "]";
+            return "Result[id=" + id + ", status=" + status + ", replayed=" + replayed + "]";
         }
     }
 
@@ -77,7 +89,7 @@ class StripeApi {
                 .build();
 
             PaymentIntent pi = client.paymentIntents().create(builder.build(), options);
-            return new Result(pi.getId(), pi.getStatus());
+            return Result.fromPaymentIntent(pi);
 
         } catch (StripeException e) {
             throw new VerificationFailedException(e.getMessage());

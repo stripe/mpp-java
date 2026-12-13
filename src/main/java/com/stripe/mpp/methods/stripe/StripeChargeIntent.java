@@ -6,6 +6,8 @@ import com.stripe.mpp.error.InvalidChallengeException;
 import com.stripe.mpp.error.PaymentExpiredException;
 import com.stripe.mpp.error.VerificationFailedException;
 import com.stripe.mpp.server.Intent;
+import com.stripe.mpp.store.MemoryStore;
+import com.stripe.mpp.store.Store;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -24,28 +26,45 @@ import java.util.Objects;
  *   <li>{@code "externalId"} — optional external tracking identifier</li>
  * </ul>
  *
+ * <p>Create the intent once and reuse it across requests.
+ *
  * <pre>{@code
+ * // At startup:
+ * StripeChargeIntent intent = Stripe.chargeIntent(secretKey);
+ *
+ * // In your HTTP handler:
  * VerifyResult result = server.charge(
  *     request.getHeader("Authorization"),
- *     Stripe.chargeIntent(secretKey),
+ *     intent,
  *     "10.00", "usd", networkId
  * );
  * }</pre>
  */
 public class StripeChargeIntent implements Intent {
 
+    private static final String REPLAY_KEY_PREFIX = "stripe:payment-intent:";
+    private static final String ALREADY_PROCESSED = "Payment has already been processed";
+
     private final String secretKey;
     private final int decimals;
     private final StripeApi stripeApi;
+    private final Store store;
 
+    /** Constructs an intent with a process-local replay store. */
     public StripeChargeIntent(String secretKey) {
-        this(secretKey, StripeDefaults.DEFAULT_DECIMALS, new StripeApi());
+        this(secretKey, new MemoryStore());
     }
 
-    StripeChargeIntent(String secretKey, int decimals, StripeApi stripeApi) {
+    /** Constructs an intent with a replay store. Use a durable, shared store in production. */
+    public StripeChargeIntent(String secretKey, Store store) {
+        this(secretKey, StripeDefaults.DEFAULT_DECIMALS, new StripeApi(), store);
+    }
+
+    StripeChargeIntent(String secretKey, int decimals, StripeApi stripeApi, Store store) {
         this.secretKey = secretKey;
         this.decimals = decimals;
         this.stripeApi = stripeApi;
+        this.store = Objects.requireNonNull(store, "store");
     }
 
     @Override
@@ -103,6 +122,9 @@ public class StripeChargeIntent implements Intent {
         StripeApi.Result result = stripeApi.createAndConfirm(
             secretKey, amountMinorUnits, currency, spt, paymentMethodTypes, metadata, challengeId);
 
+        if (result.replayed()) {
+            throw new VerificationFailedException(ALREADY_PROCESSED);
+        }
         if ("requires_action".equals(result.status())) {
             throw new com.stripe.mpp.error.PaymentActionRequiredException(
                 "PaymentIntent " + result.id() + " requires action");
@@ -112,7 +134,14 @@ public class StripeChargeIntent implements Intent {
                 "PaymentIntent " + result.id() + " has status: " + result.status());
         }
 
-        return Receipt.success(result.id(), "stripe", requestExternalId);
+        String paymentIntentId = result.id();
+        if (paymentIntentId == null || paymentIntentId.isBlank()) {
+            throw new VerificationFailedException("missing PaymentIntent ID");
+        }
+        if (!store.tryClaim(REPLAY_KEY_PREFIX + paymentIntentId)) {
+            throw new VerificationFailedException(ALREADY_PROCESSED);
+        }
+        return Receipt.success(paymentIntentId, "stripe", requestExternalId);
     }
 
     @SuppressWarnings("unchecked")

@@ -2,10 +2,13 @@ package com.stripe.mpp.methods.stripe;
 
 import com.stripe.mpp.server.Intent;
 import com.stripe.mpp.server.Method;
+import com.stripe.mpp.store.MemoryStore;
+import com.stripe.mpp.store.Store;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * MPP payment method for Stripe.
@@ -27,19 +30,19 @@ public class StripeMethod implements Method {
     private final String externalId;
     private final StripeChargeIntent chargeIntent;
 
-    StripeMethod(
+    private StripeMethod(
         String secretKey,
         String networkId,
         List<String> paymentMethods,
         Map<String, String> metadata,
         String externalId,
-        int decimals
+        Store store
     ) {
         this.networkId      = networkId;
         this.paymentMethods = requirePaymentMethodTypes(paymentMethods);
         this.metadata       = metadata;
         this.externalId     = externalId;
-        this.chargeIntent   = new StripeChargeIntent(secretKey, decimals, new StripeApi());
+        this.chargeIntent   = new StripeChargeIntent(secretKey, store);
     }
 
     /**
@@ -58,6 +61,7 @@ public class StripeMethod implements Method {
         private List<String> paymentMethods = List.of("card");
         private Map<String, String> metadata;
         private String externalId;
+        private Store store;
 
         private Builder(String secretKey, String networkId) {
             this.secretKey = secretKey;
@@ -82,8 +86,15 @@ public class StripeMethod implements Method {
             return this;
         }
 
+        /** Configures the replay store. Use a durable store shared across servers in production. */
+        public Builder store(Store store) {
+            this.store = Objects.requireNonNull(store, "store");
+            return this;
+        }
+
         public StripeMethod build() {
-            return new StripeMethod(secretKey, networkId, paymentMethods, metadata, externalId, StripeDefaults.DEFAULT_DECIMALS);
+            return new StripeMethod(secretKey, networkId, paymentMethods, metadata, externalId,
+                store != null ? store : new MemoryStore());
         }
     }
 

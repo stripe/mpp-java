@@ -1,5 +1,7 @@
 package com.stripe.mpp.methods.stripe;
 
+import com.stripe.mpp.store.Store;
+
 import java.util.List;
 import java.util.Map;
 
@@ -46,10 +48,7 @@ public final class Stripe {
         List<String> paymentMethods,
         Map<String, String> metadata
     ) {
-        return new StripeMethod(
-            secretKey, networkId, paymentMethods, metadata, null,
-            StripeDefaults.DEFAULT_DECIMALS
-        );
+        return method(secretKey, networkId, paymentMethods, metadata, null);
     }
 
     /**
@@ -62,10 +61,11 @@ public final class Stripe {
         Map<String, String> metadata,
         String externalId
     ) {
-        return new StripeMethod(
-            secretKey, networkId, paymentMethods, metadata, externalId,
-            StripeDefaults.DEFAULT_DECIMALS
-        );
+        return StripeMethod.of(secretKey, networkId)
+            .paymentMethods(paymentMethods)
+            .metadata(metadata)
+            .externalId(externalId)
+            .build();
     }
 
     /**
@@ -74,5 +74,10 @@ public final class Stripe {
      */
     public static StripeChargeIntent chargeIntent(String secretKey) {
         return new StripeChargeIntent(secretKey);
+    }
+
+    /** Returns a standalone charge intent with a custom replay store. */
+    public static StripeChargeIntent chargeIntent(String secretKey, Store store) {
+        return new StripeChargeIntent(secretKey, store);
     }
 }

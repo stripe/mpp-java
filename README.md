@@ -153,6 +153,21 @@ TempoMethod tempo = TempoMethod.of()
 
 The Tempo Relay performs its own replay protection.
 
+### Stripe charge replay protection
+
+The Stripe charge method rejects idempotently replayed Stripe responses and atomically claims each
+successful PaymentIntent ID in a `Store` before issuing a receipt. Reuse the same charge intent
+across requests. The default store is in memory and loses its claims on restart. In production,
+configure a durable store shared by all instances that accept the same payments.
+
+```java
+StripeMethod stripe = StripeMethod.of(stripeSecretKey, networkId)
+    .store(key -> redis.setnx(key, "1") == 1)
+    .build();
+```
+
+For a standalone intent, use `Stripe.chargeIntent(stripeSecretKey, store)`.
+
 ## Releasing
 
 1. Create a release branch and update `VERSION_NAME` in `gradle.properties` and the version references in this README.

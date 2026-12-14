@@ -6,11 +6,17 @@ import com.stripe.mpp.Receipt;
 import com.stripe.mpp.error.VerificationFailedException;
 import com.stripe.mpp.store.MemoryStore;
 import com.stripe.mpp.store.Store;
+import org.bouncycastle.util.encoders.Hex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.web3j.crypto.Hash;
+import org.web3j.rlp.RlpEncoder;
+import org.web3j.rlp.RlpList;
+import org.web3j.rlp.RlpString;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +33,7 @@ class TempoChargeIntentTest {
     static final String RECIPIENT = "0xabcdef1234567890abcdef1234567890abcdef12";
     static final long   AMOUNT_ATOMIC = 1_000_000L;
     static final int     CHAIN_ID = TempoDefaults.TESTNET_CHAIN_ID;
+    static final String RAW_TX = "0xdeadbeef";
     static final String HASH_DEADBEEF = "0x" + "1".repeat(64);
     static final String HASH_BAD = "0x" + "2".repeat(64);
     static final String HASH_TX = "0x" + "3".repeat(64);
@@ -135,7 +142,8 @@ class TempoChargeIntentTest {
         }
 
         @Override Map<String, Object> getTransactionReceipt(String rpcUrl, String txHash) {
-            return receiptCalls++ < nullReceiptsBeforeResult ? null : receipt;
+            if (receiptCalls++ < nullReceiptsBeforeResult || receipt == null) return null;
+            return withHash(receipt, txHash);
         }
     }
 
@@ -147,10 +155,148 @@ class TempoChargeIntentTest {
         return new TempoChargeIntent(RPC_URL, 5, 0, rpc, store);
     }
 
+    static Map<String, Object> withHash(Map<String, Object> receipt, String hash) {
+        Map<String, Object> result = new HashMap<>(receipt);
+        result.put("transactionHash", hash);
+        return result;
+    }
+
+    // Use a serialized envelope with nested calls and a 65-byte sender signature.
+    static String tempoEnvelope(int recoveryId) {
+        byte[] signature = new byte[65];
+        signature[64] = (byte) recoveryId;
+        return "0x76" + Hex.toHexString(RlpEncoder.encode(new RlpList(
+            RlpString.create(CHAIN_ID), RlpString.create(1), RlpString.create(1), RlpString.create(100_000),
+            new RlpList(new RlpList(RlpString.create(RECIPIENT), RlpString.create(0), RlpString.create("memo"))),
+            new RlpList(), RlpString.create(0), RlpString.create(0), RlpString.create(""),
+            RlpString.create(""), RlpString.create(""), RlpString.create(""), new RlpList(),
+            RlpString.create(signature)
+        )));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void recoversConfirmedTransactionByCanonicalHashWithoutRebroadcasting(int parity) {
+        String rawTx = tempoEnvelope(parity);
+        String canonicalTx = tempoEnvelope(parity + 27);
+        String expectedHash = Hash.sha3(canonicalTx);
+        assertThat(expectedHash).isNotEqualTo(Hash.sha3(rawTx));
+        List<String> submissions = new ArrayList<>();
+        List<String> lookups = new ArrayList<>();
+        Store store = new MemoryStore();
+        TempoRpc rpc = new TempoRpc() {
+            @Override String sendRawTransaction(String url, String tx) {
+                submissions.add(tx);
+                throw new VerificationFailedException("broadcast reply unavailable");
+            }
+
+            @Override Map<String, Object> getTransactionReceipt(String url, String hash) {
+                lookups.add(hash);
+                assertThat(hash).isEqualTo(expectedHash);
+                return withHash(successReceipt(), expectedHash);
+            }
+        };
+
+        assertThat(intent(rpc, store).verify(txCredential(rawTx), REQUEST).reference()).isEqualTo(expectedHash);
+        assertThatThrownBy(() -> intent(rpc, store).verify(txCredential(canonicalTx), REQUEST))
+            .isInstanceOf(VerificationFailedException.class).hasMessageContaining("already used");
+        assertThatThrownBy(() -> intent(rpc, store).verify(hashCredential(expectedHash), REQUEST))
+            .isInstanceOf(VerificationFailedException.class).hasMessageContaining("already used");
+        assertThat(submissions).containsExactly(rawTx);
+        assertThat(lookups).containsOnly(expectedHash);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void keepsOriginalBroadcastErrorAndChecksOnlyReceiptOnRetry(boolean lookupFails) {
+        String expectedHash = Hash.sha3(RAW_TX);
+        VerificationFailedException broadcastError = new VerificationFailedException("broadcast reply unavailable");
+        VerificationFailedException lookupError = new VerificationFailedException("receipt lookup unavailable");
+        List<String> submissions = new ArrayList<>();
+        List<String> lookups = new ArrayList<>();
+        Store store = new MemoryStore();
+        TempoRpc rpc = new TempoRpc() {
+            @Override String sendRawTransaction(String url, String tx) {
+                submissions.add(tx);
+                throw broadcastError;
+            }
+
+            @Override Map<String, Object> getTransactionReceipt(String url, String hash) {
+                lookups.add(hash);
+                assertThat(hash).isEqualTo(expectedHash);
+                if (lookups.size() == 1) {
+                    if (lookupFails) throw lookupError;
+                    return null;
+                }
+                return withHash(successReceipt(), expectedHash);
+            }
+        };
+
+        TempoChargeIntent first = new TempoChargeIntent(RPC_URL, 1, 0, rpc, store);
+        assertThatThrownBy(() -> first.verify(txCredential(RAW_TX), REQUEST)).isSameAs(broadcastError);
+        if (lookupFails) assertThat(broadcastError.getSuppressed()).containsExactly(lookupError);
+
+        assertThat(intent(rpc, store).verify(txCredential(RAW_TX), REQUEST).reference()).isEqualTo(expectedHash);
+        assertThat(submissions).containsExactly(RAW_TX);
+        assertThat(lookups).containsExactly(expectedHash, expectedHash);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "missing-hash, receipt hash",
+        "wrong-hash, receipt hash",
+        "reverted, transaction reverted",
+        "wrong-transfer, Transfer",
+        "wrong-memo, memo is not bound"
+    })
+    void recoveryRequiresMatchingSuccessfulChallengeBoundReceipt(String outcome, String message) {
+        String expectedHash = Hash.sha3(RAW_TX);
+        Map<String, Object> receipt = withHash(successReceipt(), expectedHash);
+        switch (outcome) {
+            case "missing-hash": receipt.remove("transactionHash"); break;
+            case "wrong-hash": receipt.put("transactionHash", HASH_BAD); break;
+            case "reverted": receipt.put("status", "0x0"); break;
+            case "wrong-transfer": receipt.put("logs", List.of()); break;
+            case "wrong-memo":
+                receipt.put("logs", receiptWithMemoLog(TOKEN_CONTRACT, SENDER, RECIPIENT, AMOUNT_ATOMIC,
+                    Attribution.encode(ECHO.realm(), "another-challenge")).get("logs"));
+                break;
+            default: throw new AssertionError(outcome);
+        }
+
+        Store store = new MemoryStore();
+        TempoRpc rpc = new TempoRpc() {
+            @Override String sendRawTransaction(String url, String tx) {
+                throw new VerificationFailedException("broadcast reply unavailable");
+            }
+
+            @Override Map<String, Object> getTransactionReceipt(String url, String hash) {
+                assertThat(hash).isEqualTo(expectedHash);
+                return receipt;
+            }
+        };
+        assertThatThrownBy(() -> intent(rpc, store).verify(txCredential(RAW_TX), REQUEST))
+            .isInstanceOf(VerificationFailedException.class).hasMessageContaining(message);
+
+        // Rejected receipts don't consume the claim used for a verified payment.
+        assertThat(intent(new StubRpc(null, successReceipt(), 0), store)
+            .verify(hashCredential(expectedHash), REQUEST).reference()).isEqualTo(expectedHash);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0x", "0x123", "0xwat", "deadbeef"})
+    void malformedSignedTransactionIsRejectedBeforeBroadcast(String rawTx) {
+        StubRpc rpc = new StubRpc(HASH_DEADBEEF, successReceipt(), 0);
+        assertThatThrownBy(() -> intent(rpc).verify(txCredential(rawTx), REQUEST))
+            .isInstanceOf(VerificationFailedException.class).hasMessageContaining("invalid signed transaction");
+        assertThat(rpc.sendCalls).isZero();
+        assertThat(rpc.receiptCalls).isZero();
+    }
+
     @Test
     void pullPaymentBroadcastsAndReturnsReceipt() {
         StubRpc rpc = new StubRpc(HASH_DEADBEEF, successReceipt(), 0);
-        Receipt receipt = intent(rpc).verify(txCredential("0xsignedtx"), REQUEST);
+        Receipt receipt = intent(rpc).verify(txCredential(RAW_TX), REQUEST);
 
         assertThat(receipt.status()).isEqualTo("success");
         assertThat(receipt.reference()).isEqualTo(HASH_DEADBEEF);
@@ -164,7 +310,7 @@ class TempoChargeIntentTest {
         receipt.put("from", receiptSender);
 
         Receipt result = intent(new StubRpc(HASH_DEADBEEF, receipt, 0))
-            .verify(txCredential("0xsignedtx", didPkh(CHAIN_ID, SENDER)), REQUEST_WITH_CHAIN);
+            .verify(txCredential(RAW_TX, didPkh(CHAIN_ID, SENDER)), REQUEST_WITH_CHAIN);
 
         assertThat(result.reference()).isEqualTo(HASH_DEADBEEF);
     }
@@ -172,7 +318,7 @@ class TempoChargeIntentTest {
     @Test
     void transactionRejectsSourceDifferingFromTransferSender() {
         assertThatThrownBy(() -> intent(new StubRpc(HASH_DEADBEEF, successReceipt(), 0))
-            .verify(txCredential("0xsignedtx", didPkh(CHAIN_ID, RECIPIENT)), REQUEST_WITH_CHAIN))
+            .verify(txCredential(RAW_TX, didPkh(CHAIN_ID, RECIPIENT)), REQUEST_WITH_CHAIN))
             .isInstanceOf(VerificationFailedException.class)
             .hasMessageContaining("Transfer");
     }
@@ -186,7 +332,7 @@ class TempoChargeIntentTest {
         };
         for (String source : List.of("not-a-did", didPkh(1, SENDER))) {
             assertThatThrownBy(() -> intent(rpc)
-                .verify(txCredential("0xsignedtx", source), REQUEST_WITH_CHAIN))
+                .verify(txCredential(RAW_TX, source), REQUEST_WITH_CHAIN))
                 .isInstanceOf(VerificationFailedException.class);
         }
     }
@@ -194,7 +340,7 @@ class TempoChargeIntentTest {
     @Test
     void pullPaymentWaitsForReceiptToMine() {
         StubRpc rpc = new StubRpc(HASH_DEADBEEF, successReceipt(), 2);
-        Receipt receipt = intent(rpc).verify(txCredential("0xsignedtx"), REQUEST);
+        Receipt receipt = intent(rpc).verify(txCredential(RAW_TX), REQUEST);
 
         assertThat(receipt.reference()).isEqualTo(HASH_DEADBEEF);
     }
@@ -203,7 +349,7 @@ class TempoChargeIntentTest {
     void pullRejectsMalformedHashReturnedByRpc() {
         StubRpc rpc = new StubRpc("0x1234", successReceipt(), 0);
 
-        assertThatThrownBy(() -> intent(rpc).verify(txCredential("0xsignedtx"), REQUEST))
+        assertThatThrownBy(() -> intent(rpc).verify(txCredential(RAW_TX), REQUEST))
             .isInstanceOf(VerificationFailedException.class)
             .hasMessageContaining("invalid transaction hash");
         assertThat(rpc.receiptCalls).isZero();
@@ -213,7 +359,7 @@ class TempoChargeIntentTest {
     void revertedTransactionThrows() {
         StubRpc rpc = new StubRpc(HASH_BAD, Map.of("status", "0x0"), 0);
 
-        assertThatThrownBy(() -> intent(rpc).verify(txCredential("0xsignedtx"), REQUEST))
+        assertThatThrownBy(() -> intent(rpc).verify(txCredential(RAW_TX), REQUEST))
             .isInstanceOf(VerificationFailedException.class)
             .hasMessageContaining("reverted");
     }
@@ -222,7 +368,7 @@ class TempoChargeIntentTest {
     void receiptTimeoutThrows() {
         StubRpc rpc = new StubRpc(HASH_TX, null, Integer.MAX_VALUE);
 
-        assertThatThrownBy(() -> intent(rpc).verify(txCredential("0xsignedtx"), REQUEST))
+        assertThatThrownBy(() -> intent(rpc).verify(txCredential(RAW_TX), REQUEST))
             .isInstanceOf(VerificationFailedException.class)
             .hasMessageContaining("timeout");
     }
@@ -317,7 +463,7 @@ class TempoChargeIntentTest {
         Store store = new MemoryStore();
 
         Receipt first = intent(new StubRpc(HASH_SHARED, successReceipt(), 0), store)
-            .verify(txCredential("0xsignedtx"), REQUEST);
+            .verify(txCredential(RAW_TX), REQUEST);
         assertThat(first.reference()).isEqualTo(HASH_SHARED);
 
         assertThatThrownBy(() -> intent(new StubRpc(null, successReceipt(), 0), store)
@@ -349,7 +495,7 @@ class TempoChargeIntentTest {
         String otherContract = "0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddead";
         StubRpc rpc = new StubRpc(HASH_TX, receiptWithLog(otherContract, SENDER, RECIPIENT, AMOUNT_ATOMIC), 0);
 
-        assertThatThrownBy(() -> intent(rpc).verify(txCredential("0xsignedtx"), REQUEST))
+        assertThatThrownBy(() -> intent(rpc).verify(txCredential(RAW_TX), REQUEST))
             .isInstanceOf(VerificationFailedException.class)
             .hasMessageContaining("Transfer");
     }
@@ -359,7 +505,7 @@ class TempoChargeIntentTest {
         String otherRecipient = "0x9999999999999999999999999999999999999999";
         StubRpc rpc = new StubRpc(HASH_TX, receiptWithLog(TOKEN_CONTRACT, SENDER, otherRecipient, AMOUNT_ATOMIC), 0);
 
-        assertThatThrownBy(() -> intent(rpc).verify(txCredential("0xsignedtx"), REQUEST))
+        assertThatThrownBy(() -> intent(rpc).verify(txCredential(RAW_TX), REQUEST))
             .isInstanceOf(VerificationFailedException.class)
             .hasMessageContaining("Transfer");
     }
@@ -368,7 +514,7 @@ class TempoChargeIntentTest {
     void wrongAmountThrows() {
         StubRpc rpc = new StubRpc(HASH_TX, receiptWithLog(TOKEN_CONTRACT, SENDER, RECIPIENT, AMOUNT_ATOMIC - 1), 0);
 
-        assertThatThrownBy(() -> intent(rpc).verify(txCredential("0xsignedtx"), REQUEST))
+        assertThatThrownBy(() -> intent(rpc).verify(txCredential(RAW_TX), REQUEST))
             .isInstanceOf(VerificationFailedException.class)
             .hasMessageContaining("Transfer");
     }
@@ -379,7 +525,7 @@ class TempoChargeIntentTest {
         tampered.put("from", RECIPIENT);
         StubRpc rpc = new StubRpc(HASH_TX, tampered, 0);
 
-        assertThatThrownBy(() -> intent(rpc).verify(txCredential("0xsignedtx"), REQUEST))
+        assertThatThrownBy(() -> intent(rpc).verify(txCredential(RAW_TX), REQUEST))
             .isInstanceOf(VerificationFailedException.class)
             .hasMessageContaining("Transfer");
     }
@@ -389,7 +535,7 @@ class TempoChargeIntentTest {
         Map<String, Object> receipt = Map.of("status", "0x1", "from", SENDER, "logs", List.of());
         StubRpc rpc = new StubRpc(HASH_TX, receipt, 0);
 
-        assertThatThrownBy(() -> intent(rpc).verify(txCredential("0xsignedtx"), REQUEST))
+        assertThatThrownBy(() -> intent(rpc).verify(txCredential(RAW_TX), REQUEST))
             .isInstanceOf(VerificationFailedException.class)
             .hasMessageContaining("Transfer");
     }
@@ -493,7 +639,7 @@ class TempoChargeIntentTest {
         }
         Credential credential = new Credential(ECHO,
             "hash".equals(type) ? Map.of("type", type, "hash", HASH_STOLEN)
-                : Map.of("type", type, "signature", "0xsignedtx"),
+                : Map.of("type", type, "signature", RAW_TX),
             declaredPayer ? didPkh(CHAIN_ID, SENDER) : null);
         StubRpc rpc = new StubRpc(HASH_STOLEN,
             receiptWithMemoLog(TOKEN_CONTRACT, SENDER, RECIPIENT, AMOUNT_ATOMIC, merchantMemo), 0);
@@ -513,7 +659,7 @@ class TempoChargeIntentTest {
             TOKEN_CONTRACT.toUpperCase(), SENDER, RECIPIENT, AMOUNT_ATOMIC, BOUND_MEMO);
         StubRpc rpc = new StubRpc(HASH_TX, receipt, 0);
 
-        Receipt result = intent(rpc).verify(txCredential("0xsignedtx"), REQUEST);
+        Receipt result = intent(rpc).verify(txCredential(RAW_TX), REQUEST);
         assertThat(result.status()).isEqualTo("success");
     }
 

@@ -1,5 +1,6 @@
 package com.stripe.mpp.integration;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.stripe.mpp.Challenge;
 import com.stripe.mpp.ChallengeEcho;
 import com.stripe.mpp.Credential;
@@ -11,6 +12,7 @@ import com.stripe.mpp.methods.tempo.TempoChargeIntent;
 import com.stripe.mpp.methods.tempo.TempoMethod;
 import com.stripe.mpp.server.MppHandler;
 import com.stripe.mpp.server.VerifyResult;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -27,7 +29,9 @@ import org.web3j.rlp.RlpString;
 import org.web3j.rlp.RlpType;
 import org.web3j.utils.Numeric;
 
+import java.io.IOException;
 import java.math.BigInteger;
+import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -37,6 +41,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -96,6 +102,55 @@ class TempoIntegrationTest {
         assertThat(receipt.status()).isEqualTo("success");
         assertThat(receipt.method()).isEqualTo("tempo");
         assertThat(receipt.reference()).startsWith("0x");
+    }
+
+    @Test
+    void transactionCredentialRecoversWhenNodeAcceptsBroadcastButReplyIsLost() throws Exception {
+        String rawTx = buildSignedTx(nextNonce(), BigInteger.valueOf(1_000L), boundMemo());
+        ObjectMapper mapper = new ObjectMapper();
+        AtomicInteger submissions = new AtomicInteger();
+        AtomicReference<String> acceptedHash = new AtomicReference<>();
+        HttpServer proxy = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        proxy.createContext("/", exchange -> {
+            try {
+                byte[] request = exchange.getRequestBody().readAllBytes();
+                HttpResponse<byte[]> response = http.send(HttpRequest.newBuilder(URI.create(rpcUrl))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(request))
+                    .build(), HttpResponse.BodyHandlers.ofByteArray());
+                byte[] body = response.body();
+                var requestJson = mapper.readTree(request);
+                if ("eth_sendRawTransaction".equals(requestJson.path("method").asText())) {
+                    submissions.incrementAndGet();
+                    var result = mapper.readTree(body).get("result");
+                    if (result != null && result.isTextual()) {
+                        acceptedHash.set(result.asText());
+                        body = mapper.writeValueAsBytes(Map.of(
+                            "jsonrpc", "2.0", "id", requestJson.get("id"),
+                            "error", Map.of("code", -32000, "message", "broadcast reply unavailable")
+                        ));
+                    }
+                }
+                exchange.sendResponseHeaders(response.statusCode(), body.length);
+                exchange.getResponseBody().write(body);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException(e);
+            } finally {
+                exchange.close();
+            }
+        });
+        proxy.start();
+        try {
+            TempoChargeIntent intent = Tempo.chargeIntent("http://127.0.0.1:" + proxy.getAddress().getPort());
+            Receipt receipt = intent.verify(txCredential(rawTx), baseRequest());
+
+            assertThat(acceptedHash.get()).isNotNull();
+            assertThat(receipt.reference()).isEqualTo(acceptedHash.get());
+            assertThat(submissions.get()).isEqualTo(1);
+        } finally {
+            proxy.stop(0);
+        }
     }
 
     /** Client broadcasts first and passes only the hash — server polls for the receipt. */

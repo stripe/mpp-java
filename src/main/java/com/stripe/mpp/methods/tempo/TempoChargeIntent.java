@@ -56,6 +56,7 @@ public class TempoChargeIntent implements Intent {
     static final String TRANSFER_WITH_MEMO_TOPIC =
         "0x57bc7354aa85aed339e000bccffabbc529466af35f0772c8f8ee1145927de7f0";
     private static final String REPLAY_KEY_PREFIX = "tempo:hash:";
+    private static final String BROADCAST_KEY_PREFIX = "tempo:broadcast:";
     private static final Pattern PKH_SOURCE =
         Pattern.compile("^did:pkh:eip155:(0|[1-9]\\d*):([^:]+)$");
     private static final Pattern ADDRESS =
@@ -126,15 +127,33 @@ public class TempoChargeIntent implements Intent {
 
     private Receipt verifyTransaction(String rawTx, Map<String, Object> request, Credential credential) {
         String sourceAddress = parseCredentialSource(credential.source(), chainIdFrom(request));
-        String txHash = canonicalTransactionHash(rpc.sendRawTransaction(rpcUrl, rawTx));
-        return claimOnce(awaitReceipt(txHash, request, credential, sourceAddress));
+        String signedHash = TempoTransactionHash.fromSignedTransaction(rawTx);
+        if (!store.tryClaim(BROADCAST_KEY_PREFIX + signedHash)) {
+            // A previous attempt may already have reached the node. Only check the receipt.
+            return claimOnce(verifyTransactionReceipt(
+                signedHash, requireReceipt(signedHash), request, credential, sourceAddress
+            ));
+        }
+
+        String returnedHash;
+        try {
+            returnedHash = rpc.sendRawTransaction(rpcUrl, rawTx);
+        } catch (VerificationFailedException broadcastError) {
+            Map<String, Object> recovered = recoverReceipt(signedHash, broadcastError);
+            return claimOnce(verifyTransactionReceipt(signedHash, recovered, request, credential, sourceAddress));
+        }
+        String txHash = canonicalTransactionHash(returnedHash);
+        return claimOnce(verifyTransactionReceipt(txHash, requireReceipt(txHash), request, credential, sourceAddress));
     }
 
     private Receipt verifyHash(String txHash, Map<String, Object> request, Credential credential) {
         // Validate the declared payer before reserving the hash so a malformed
         // source cannot burn an otherwise valid payment.
         String sourceAddress = parseCredentialSource(credential.source(), chainIdFrom(request));
-        return claimOnce(awaitReceipt(canonicalTransactionHash(txHash), request, credential, sourceAddress));
+        String canonicalHash = canonicalTransactionHash(txHash);
+        return claimOnce(verifyReceipt(
+            canonicalHash, requireReceipt(canonicalHash), request, credential, sourceAddress
+        ));
     }
 
     /** Records first use of the settled transaction, rejecting a hash that was already claimed. */
@@ -153,28 +172,30 @@ public class TempoChargeIntent implements Intent {
         return txHash.toLowerCase(Locale.ROOT);
     }
 
-    private Receipt awaitReceipt(
-        String txHash,
-        Map<String, Object> request,
-        Credential credential,
-        String sourceAddress
-    ) {
+    private Map<String, Object> recoverReceipt(String txHash, VerificationFailedException broadcastError) {
+        if (Thread.currentThread().isInterrupted()) throw broadcastError;
+
+        Map<String, Object> receipt;
+        try {
+            receipt = pollReceipt(txHash);
+        } catch (VerificationFailedException lookupError) {
+            if (lookupError != broadcastError) broadcastError.addSuppressed(lookupError);
+            throw broadcastError;
+        }
+        if (receipt == null) throw broadcastError;
+        return receipt;
+    }
+
+    private Map<String, Object> requireReceipt(String txHash) {
+        Map<String, Object> receipt = pollReceipt(txHash);
+        if (receipt == null) throw new VerificationFailedException("transaction receipt timeout");
+        return receipt;
+    }
+
+    private Map<String, Object> pollReceipt(String txHash) {
         for (int i = 0; i < maxRetries; i++) {
             Map<String, Object> receipt = rpc.getTransactionReceipt(rpcUrl, txHash);
-            if (receipt != null) {
-                if (!"0x1".equals(receipt.get("status"))) {
-                    throw new VerificationFailedException("transaction reverted");
-                }
-                String expectedSender = sourceAddress != null ? sourceAddress : (String) receipt.get("from");
-                List<MatchedLog> matched = matchTransferLogs(receipt, request, expectedSender);
-                if (matched.isEmpty()) {
-                    throw new VerificationFailedException(
-                        "transaction logs contain no Transfer matching the request currency, recipient, and amount"
-                    );
-                }
-                assertChallengeBoundMemo(matched, credential);
-                return Receipt.success(txHash, "tempo");
-            }
+            if (receipt != null) return receipt;
             if (i < maxRetries - 1) {
                 try {
                     Thread.sleep(retryDelayMs);
@@ -184,7 +205,34 @@ public class TempoChargeIntent implements Intent {
                 }
             }
         }
-        throw new VerificationFailedException("transaction receipt timeout");
+        return null;
+    }
+
+    private Receipt verifyTransactionReceipt(
+        String txHash, Map<String, Object> receipt, Map<String, Object> request, Credential credential, String sourceAddress
+    ) {
+        Object receiptHash = receipt.get("transactionHash");
+        if (!(receiptHash instanceof String) || !txHash.equalsIgnoreCase((String) receiptHash)) {
+            throw new VerificationFailedException("receipt hash does not match the submitted transaction");
+        }
+        return verifyReceipt(txHash, receipt, request, credential, sourceAddress);
+    }
+
+    private Receipt verifyReceipt(
+        String txHash, Map<String, Object> receipt, Map<String, Object> request, Credential credential, String sourceAddress
+    ) {
+        if (!"0x1".equals(receipt.get("status"))) {
+            throw new VerificationFailedException("transaction reverted");
+        }
+        String expectedSender = sourceAddress != null ? sourceAddress : (String) receipt.get("from");
+        List<MatchedLog> matched = matchTransferLogs(receipt, request, expectedSender);
+        if (matched.isEmpty()) {
+            throw new VerificationFailedException(
+                "transaction logs contain no Transfer matching the request currency, recipient, and amount"
+            );
+        }
+        assertChallengeBoundMemo(matched, credential);
+        return Receipt.success(txHash, "tempo");
     }
 
     /**

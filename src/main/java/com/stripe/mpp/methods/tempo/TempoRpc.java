@@ -43,7 +43,11 @@ class TempoRpc {
     @SuppressWarnings("unchecked")
     Map<String, Object> getTransactionReceipt(String rpcUrl, String txHash) {
         Object result = call(rpcUrl, "eth_getTransactionReceipt", List.of(txHash));
-        return result == null ? null : (Map<String, Object>) result;
+        if (result == null) return null;
+        if (!(result instanceof Map<?, ?>)) {
+            throw new VerificationFailedException("unexpected eth_getTransactionReceipt response");
+        }
+        return (Map<String, Object>) result;
     }
 
     @SuppressWarnings("unchecked")
@@ -69,6 +73,9 @@ class TempoRpc {
                 throw new VerificationFailedException("RPC error: " + error.get("message"));
             }
             return responseMap.get("result");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new VerificationFailedException("RPC call interrupted");
         } catch (VerificationFailedException e) {
             throw e;
         } catch (Exception e) {

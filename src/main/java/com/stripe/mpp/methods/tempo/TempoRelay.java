@@ -8,22 +8,18 @@ import com.stripe.mpp.error.PaymentException;
 import com.stripe.mpp.error.PaymentExpiredException;
 import com.stripe.mpp.error.VerificationFailedException;
 import com.stripe.mpp.server.ValidationResult;
-import org.bouncycastle.jcajce.provider.digest.Keccak;
-import org.bouncycastle.util.encoders.DecoderException;
-import org.bouncycastle.util.encoders.Hex;
 
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 
 /** Configuration and client for Tempo API's MPP relay. */
 public final class TempoRelay {
@@ -72,14 +68,14 @@ public final class TempoRelay {
 
     Receipt broadcast(Credential credential) {
         String body = relayBody(credential, challengeRequest(credential));
-        return toReceipt(post(broadcastUrl, body, idempotencyKey(credential, body)));
+        return toReceipt(post(broadcastUrl, body, idempotencyKey()));
     }
 
     /** Validate then broadcast, building the relay request body once. */
     Receipt verify(Credential credential) {
         String body = relayBody(credential, challengeRequest(credential));
         post(validateUrl, body, null);
-        return toReceipt(post(broadcastUrl, body, idempotencyKey(credential, body)));
+        return toReceipt(post(broadcastUrl, body, idempotencyKey()));
     }
 
     private static String relayBody(Credential credential, Map<String, Object> request) {
@@ -161,33 +157,9 @@ public final class TempoRelay {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static String idempotencyKey(Credential credential, String body) {
-        Object payloadValue = credential.payload();
-        if (payloadValue instanceof Map<?, ?>) {
-            Map<String, Object> payload = (Map<String, Object>) payloadValue;
-            Object signature = payload.get("signature");
-            if ("transaction".equals(payload.get("type")) && signature instanceof String) {
-                String value = (String) signature;
-                try {
-                    if (value.startsWith("0x") && value.length() > 2) {
-                        byte[] transaction = Hex.decodeStrict(value, 2, value.length() - 2);
-                        return IDEMPOTENCY_KEY_PREFIX + "0x"
-                            + Hex.toHexString(new Keccak.Digest256().digest(transaction));
-                    }
-                } catch (DecoderException ignored) {
-                    // Fall through to the canonical credential hash.
-                }
-            }
-        }
-
-        try {
-            byte[] hash = MessageDigest.getInstance("SHA-256")
-                .digest(body.getBytes(StandardCharsets.UTF_8));
-            return IDEMPOTENCY_KEY_PREFIX + "0x" + Hex.toHexString(hash);
-        } catch (Exception e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
-        }
+    private static String idempotencyKey() {
+        // HTTP resends share a request's key; independent attempts must not recover its cached receipt.
+        return IDEMPOTENCY_KEY_PREFIX + UUID.randomUUID();
     }
 
     private static PaymentException failure(Map<String, Object> response) {

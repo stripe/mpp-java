@@ -15,15 +15,29 @@ import com.stripe.mpp.server.VerifyResult;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.net.Authenticator;
 import java.net.InetSocketAddress;
+import java.net.PasswordAuthentication;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -180,40 +194,100 @@ class TempoRelayTest {
         }
     }
 
-    @Test
-    void transactionBroadcastUsesAStableTransactionHashIdempotencyKey() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void independentAttemptsCannotReuseCachedReceipts(boolean proof, boolean splitLifecycle) throws Exception {
         try (RelayServer server = new RelayServer()) {
-            server.respond(call -> successReceipt());
+            server.respond(singleUsePayment());
             TempoChargeIntent intent = intent(server);
+            Credential credential = proof
+                ? new Credential(ECHO, Map.of("proof", "proof_123", "type", "proof"), CREDENTIAL.source())
+                : CREDENTIAL;
 
-            intent.broadcast(CREDENTIAL, REQUEST);
-            intent.broadcast(CREDENTIAL, REQUEST);
+            assertThat(verify(intent, credential, splitLifecycle).status()).isEqualTo("success");
+            assertThatThrownBy(() -> verify(intent, credential, splitLifecycle))
+                .isInstanceOf(VerificationFailedException.class);
+            assertThatThrownBy(() -> verify(intent(server), credential, splitLifecycle))
+                .isInstanceOf(VerificationFailedException.class);
 
-            assertThat(server.calls).hasSize(2);
-            String first = server.calls.get(0).idempotencyKey;
-            assertThat(first).isEqualTo(
-                "mpp_0x56570de287d73cd1cb6092bb8fdee6173974955fdef345ae579ee9f475ea7432"
-            );
-            assertThat(server.calls.get(1).idempotencyKey).isEqualTo(first);
+            assertThat(server.calls.stream().filter(call -> call.path.endsWith("/broadcast")))
+                .hasSize(3)
+                .extracting(call -> call.idempotencyKey)
+                .doesNotHaveDuplicates()
+                .allMatch(key -> key.startsWith("mpp_"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void concurrentAttemptsAuthorizeOnlyOnce(boolean splitLifecycle) throws Exception {
+        try (RelayServer server = new RelayServer()) {
+            server.respond(singleUsePayment());
+            TempoChargeIntent intent = intent(server);
+            ExecutorService executor = Executors.newFixedThreadPool(8);
+            CountDownLatch ready = new CountDownLatch(8);
+            CountDownLatch start = new CountDownLatch(1);
+            try {
+                List<Future<Boolean>> results = new ArrayList<>();
+                for (int i = 0; i < 8; i++) {
+                    results.add(executor.submit(() -> {
+                        ready.countDown();
+                        if (!start.await(5, TimeUnit.SECONDS)) throw new AssertionError("start timed out");
+                        try {
+                            return "success".equals(verify(intent, CREDENTIAL, splitLifecycle).status());
+                        } catch (VerificationFailedException e) {
+                            assertThat(e.getDetails()).containsEntry("code", "already_used");
+                            return false;
+                        }
+                    }));
+                }
+                assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+                start.countDown();
+                int authorized = 0;
+                for (Future<Boolean> result : results) {
+                    if (result.get(30, TimeUnit.SECONDS)) authorized++;
+                }
+                assertThat(authorized).isEqualTo(1);
+                assertThat(server.calls.stream().filter(call -> call.path.endsWith("/broadcast")))
+                    .hasSize(8)
+                    .extracting(call -> call.idempotencyKey)
+                    .doesNotHaveDuplicates();
+            } finally {
+                start.countDown();
+                executor.shutdownNow();
+            }
         }
     }
 
     @Test
-    void proofBroadcastUsesTheCrossSdkCanonicalCredentialHash() throws Exception {
+    void httpResendWithinAnAttemptRetainsItsIdempotencyKey() throws Exception {
         try (RelayServer server = new RelayServer()) {
-            server.respond(call -> successReceipt());
-            TempoChargeIntent intent = intent(server);
-            Credential proof = new Credential(
-                ECHO,
-                Map.of("proof", "proof_123", "type", "proof"),
-                CREDENTIAL.source()
-            );
+            Function<Call, Reply> payment = singleUsePayment();
+            AtomicBoolean first = new AtomicBoolean(true);
+            server.respond(call -> {
+                Reply reply = payment.apply(call);
+                // Settle, then require an HTTP authentication resend to recover the cached receipt.
+                return first.getAndSet(false) ? new Reply(401, "") : reply;
+            });
+            server.server.createContext("/relay/v1/mpp/broadcast", exchange -> {
+                exchange.getResponseHeaders().set("WWW-Authenticate", "Basic realm=\"relay\"");
+                server.handle(exchange);
+            });
+            HttpClient http = HttpClient.newBuilder().authenticator(new Authenticator() {
+                @Override protected PasswordAuthentication getPasswordAuthentication() {
+                    return new PasswordAuthentication("test-user", "test-password".toCharArray());
+                }
+            }).build();
+            TempoRelay relay = TempoRelay.builder("test-api-key")
+                .apiBaseUrl(server.baseUrl()).httpClient(http).build();
 
-            intent.broadcast(proof, REQUEST);
-
-            assertThat(server.calls.get(0).idempotencyKey).isEqualTo(
-                "mpp_0x2f1e58d9f7fa16847ec115a9d6262177de8ab45dd184b21891aa42d88d8e4770"
-            );
+            assertThat(relay.broadcast(CREDENTIAL).status()).isEqualTo("success");
+            assertThatThrownBy(() -> relay.broadcast(CREDENTIAL))
+                .isInstanceOf(VerificationFailedException.class);
+            assertThat(server.calls).hasSize(3);
+            assertThat(server.calls.get(1).idempotencyKey).isEqualTo(server.calls.get(0).idempotencyKey);
+            assertThat(server.calls.get(1).body).isEqualTo(server.calls.get(0).body);
+            assertThat(server.calls.get(2).idempotencyKey).isNotEqualTo(server.calls.get(0).idempotencyKey);
         }
     }
 
@@ -283,6 +357,25 @@ class TempoRelayTest {
         }
     }
 
+    private static Receipt verify(TempoChargeIntent intent, Credential credential, boolean splitLifecycle) {
+        if (splitLifecycle) {
+            intent.validate(credential, REQUEST);
+            return intent.broadcast(credential, REQUEST);
+        }
+        return intent.verify(credential, REQUEST);
+    }
+
+    private static Function<Call, Reply> singleUsePayment() {
+        Map<String, Reply> cache = new ConcurrentHashMap<>();
+        AtomicBoolean settled = new AtomicBoolean();
+        return call -> {
+            if (call.path.endsWith("/validate")) return Reply.json(200, Map.of("success", true));
+            return cache.computeIfAbsent(call.idempotencyKey, key -> settled.compareAndSet(false, true)
+                ? successReceipt()
+                : Reply.json(200, Map.of("success", false, "error", Map.of("code", "already_used"))));
+        };
+    }
+
     private static TempoChargeIntent intent(RelayServer server) {
         TempoRelay relay = TempoRelay.builder("test-api-key")
             .apiBaseUrl(server.baseUrl())
@@ -338,7 +431,7 @@ class TempoRelayTest {
 
     private static final class RelayServer implements AutoCloseable {
         final HttpServer server;
-        final List<Call> calls = new ArrayList<>();
+        final List<Call> calls = new CopyOnWriteArrayList<>();
         volatile Function<Call, Reply> responder;
 
         RelayServer() throws IOException {
